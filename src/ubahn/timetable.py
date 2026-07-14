@@ -74,8 +74,13 @@ def simulate(net: Network, tt: Timetable, edge_tuples: list[tuple],
     edge_tuples: (u, v, key, seg) per traversed edge; lines: the line
     assigned to each edge (from solver.assign_lines). Boundary rules match
     plan.build_plan: line change = transfer (walk first), same-line u-turn
-    = turnback (walk only mid-line). In-train time stays run_s + dwell_s.
+    = turnback (walk only mid-line); a street hop (walk/bike/taxi edge)
+    has no boundary of its own, and boarding after one waits for the
+    train only. In-train time stays run_s + dwell_s.
     """
+    def is_street(seg: dict) -> bool:
+        return "mode" in seg
+
     boundary_wait: dict[int, float] = {}
     fallback = 0
 
@@ -90,18 +95,31 @@ def simulate(net: Network, tt: Timetable, edge_tuples: list[tuple],
         return t
 
     u0, v0 = edge_tuples[0][0], edge_tuples[0][1]
-    d0 = _direction(net, lines[0], u0, v0)
-    first = tt.next_departure(u0, lines[0], d0, depart_s) if d0 else None
-    start_fallback = first is None
-    if first is None:
-        first = depart_s  # estimate mode has no start wait either
+    if is_street(edge_tuples[0][3]):
+        first, start_fallback = depart_s, False  # hop starts immediately
+    else:
+        d0 = _direction(net, lines[0], u0, v0)
+        first = tt.next_departure(u0, lines[0], d0, depart_s) if d0 else None
+        start_fallback = first is None
+        if first is None:
+            first = depart_s  # estimate mode has no start wait either
     t = first
 
     for i, (u, v, _k, seg) in enumerate(edge_tuples):
+        if is_street(seg):
+            t += seg["run_s"]  # hop time includes its own overhead
+            continue
         if i > 0:
+            prev_seg = edge_tuples[i - 1][3]
+            after_street = is_street(prev_seg)
             transfer = lines[i] != lines[i - 1]
             uturn = v == edge_tuples[i - 1][0]
-            if transfer or uturn:
+            if after_street:
+                # the hop already delivered you to the platform: just wait
+                board = board_time(u, lines[i], v, t, t)
+                boundary_wait[i] = board - t
+                t = board
+            elif transfer or uturn:
                 if transfer:
                     walk = net.transfer_walk_s(u)
                 elif net.is_terminus(u, lines[i]):

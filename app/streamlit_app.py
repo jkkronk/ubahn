@@ -17,7 +17,10 @@ from ubahn import progress as prog
 from ubahn.model import Network
 from ubahn.plan import RidePlan, build_plan, format_duration
 from ubahn.solver import assign_lines, solve
+from ubahn.street import is_street
 from ubahn.timetable import Timetable, best_departures, fmt_clock
+
+MODE_EMOJI = {"walk": "🚶", "bike": "🚲", "taxi": "🚕"}
 
 st.set_page_config(page_title="U-Bahn Challenge", page_icon="🚇",
                    layout="wide")
@@ -37,11 +40,13 @@ def load_timetable() -> Timetable | None:
 
 @st.cache_resource(show_spinner="Optimizing route ...")
 def solve_route(band: str, seed: int, restarts: int, closed: bool, mode: str,
-                start_id: str, depart_s: int):
+                start_id: str, depart_s: int,
+                street: tuple[str, ...] | None):
     net = load_network()
     tt = load_timetable()
     sol = solve(net, start_id, band=band, restarts=restarts, seed=seed,
-                closed=closed, mode=mode, timetable=tt, depart_s=depart_s)
+                closed=closed, mode=mode, timetable=tt, depart_s=depart_s,
+                street=street)
     plan = build_plan(net, sol, band=band, timetable=tt, depart_s=depart_s)
     return sol, plan
 
@@ -111,22 +116,41 @@ def add_stations(m: folium.Map, net: Network, visited: set[str] | None = None):
 
 
 def add_route(m: folium.Map, net: Network, sol, animate: bool):
-    coords: list[list[float]] = []
     nodes = sol.node_sequence
+    runs: list[list[list[float]]] = []   # contiguous rail stretches
+    hops: list[tuple[list[list[float]], dict]] = []  # street shortcuts
+    coords: list[list[float]] = []
     for i, seg in enumerate(sol.edge_sequence):
         geom = seg["geometry"]
         if nodes[i] != seg["u"]:  # traversed v -> u
             geom = geom[::-1]
+        if is_street(seg):
+            hops.append((geom, seg))
+            if coords:
+                runs.append(coords)
+                coords = []
+            continue
         coords.extend(geom if not coords else geom[1:])
-    if animate:
-        AntPath(coords, color="#111", weight=5, opacity=0.8, delay=400,
-                dash_array=[12, 24]).add_to(m)
-    else:
-        line = folium.PolyLine(coords, color="#111", weight=4, opacity=0.65)
-        line.add_to(m)
-        folium.plugins.PolyLineTextPath(
-            line, "  ►  ", repeat=True, offset=7,
-            attributes={"fill": "#111", "font-size": "13"},
+    if coords:
+        runs.append(coords)
+    for run in runs:
+        if animate:
+            AntPath(run, color="#111", weight=5, opacity=0.8, delay=400,
+                    dash_array=[12, 24]).add_to(m)
+        else:
+            line = folium.PolyLine(run, color="#111", weight=4, opacity=0.65)
+            line.add_to(m)
+            folium.plugins.PolyLineTextPath(
+                line, "  ►  ", repeat=True, offset=7,
+                attributes={"fill": "#111", "font-size": "13"},
+            ).add_to(m)
+    for geom, seg in hops:
+        folium.PolyLine(
+            geom, color="#c2185b", weight=4, opacity=0.9,
+            dash_array="4 10",
+            tooltip=f"{MODE_EMOJI.get(seg['mode'], '🚕')} {seg['mode']}: "
+                    f"{net.name(seg['u'])} → {net.name(seg['v'])} "
+                    f"({seg['run_s'] // 60} min)",
         ).add_to(m)
     folium.Marker(
         [net.stations[sol.start]["lat"], net.stations[sol.start]["lon"]],
@@ -170,12 +194,19 @@ mode = st.sidebar.radio(
     "Goal", ["stations", "tracks"],
     format_func={"stations": "Pass every station",
                  "tracks": "Cover every track segment"}.get)
+street_opts = st.sidebar.multiselect(
+    "Street shortcuts", ["walk", "bike", "taxi"],
+    format_func=lambda m: f"{MODE_EMOJI[m]} {m}",
+    help="Allow hopping between stations off-rail (e.g. taxi between two "
+         "dead-end termini) instead of riding a branch back. Every station "
+         "is still passed by train.")
+street = tuple(sorted(street_opts)) or None
 with st.sidebar.expander("Solver settings"):
     seed = st.number_input("Random seed", 0, 9999, 7)
     restarts = st.number_input("Restarts", 100, 20000, 2000, step=100)
 
 sol, plan = solve_route(band, int(seed), int(restarts), closed, mode,
-                        start_id, depart_s)
+                        start_id, depart_s, street)
 if not hasattr(plan, "real_waits") or not hasattr(sol, "skipped_segments"):
     # hot reload left an object from an older code version in the cache
     st.cache_resource.clear()
@@ -187,9 +218,12 @@ st.sidebar.metric("Riding time", format_duration(plan.ride_s))
 st.sidebar.metric("Transfers / turnbacks",
                   f"{plan.n_transfers}× / {plan.n_turnbacks}× "
                   f"({format_duration(plan.transfer_s)})")
-ridden = {s["id"] for s in sol.edge_sequence}
+ridden = {s["id"] for s in sol.edge_sequence if not is_street(s)}
 st.sidebar.metric("Stations / segments ridden",
                   f"{len(plan.station_order)} / {len(ridden)}")
+if plan.n_street:
+    st.sidebar.metric("Street hops",
+                      f"{plan.n_street}× ({format_duration(plan.street_s)})")
 if sol.skipped_segments:
     st.sidebar.caption(
         f"{len(sol.skipped_segments)} connector segment(s) skipped — "
@@ -253,6 +287,15 @@ with tab_plan:
                    f"↩️ turn back ({badge(net, leg.line)}) at "
                    f"{net.name(leg.from_station)}",
                    f"wait for opposite train ≈ {format_duration(leg.duration_s)}",
+                   format_duration(leg.duration_s))
+        elif leg.kind == "street":
+            step += 1
+            row = (str(step), clock,
+                   f"{MODE_EMOJI.get(leg.line, '🚕')} {leg.line} "
+                   f"{net.name(leg.from_station)} → "
+                   f"{net.name(leg.to_station)}",
+                   "street hop — leave the system, every station is still "
+                   "passed by train",
                    format_duration(leg.duration_s))
         else:
             step += 1
@@ -325,7 +368,14 @@ with tab_ride:
             color)
         if boundary is not None and follow is not None:
             b_station = net.name(boundary.from_station)
-            if boundary.kind == "transfer":
+            if boundary.kind == "street":
+                nxt_txt = (f"{MODE_EMOJI.get(boundary.line, '🚕')} then "
+                           f"{boundary.line} from {b_station} to "
+                           f"<b>{net.name(boundary.to_station)}</b> "
+                           f"(≈ {format_duration(boundary.duration_s)}), "
+                           f"board {badge(net, follow.line)} toward "
+                           f"<b>{follow.toward}</b>")
+            elif boundary.kind == "transfer":
                 nxt_txt = (f"🚶 then change to {badge(net, follow.line)} "
                            f"toward <b>{follow.toward}</b> at {b_station} "
                            f"(≈ {format_duration(boundary.duration_s)})")

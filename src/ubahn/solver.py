@@ -27,6 +27,7 @@ from dataclasses import dataclass
 import networkx as nx
 
 from .model import Network
+from .street import street_segment, street_time
 from .timetable import Timetable, simulate
 
 
@@ -199,10 +200,18 @@ def _search_exclusions(net: Network, optional: list[dict],
 
 def eulerize(net: Network, start: str, band: str = "day",
              closed: bool = False, include: list[dict] | None = None,
-             dist: dict | None = None) -> tuple[nx.MultiGraph, str, float]:
+             dist: dict | None = None,
+             street_modes: tuple[str, ...] | None = None,
+             dist_rail: dict | None = None
+             ) -> tuple[nx.MultiGraph, str, float]:
     """Duplicate min-cost paths so an Euler circuit (closed) or Euler path
     from `start` (open, best end swept) exists over `include` segments.
-    Duplicated paths may ride ANY segment, including excluded ones."""
+    Duplicated paths may ride ANY segment, including excluded ones.
+
+    With street_modes, a matched odd pair may instead be joined by a
+    street hop (walk/bike/taxi edge) when that beats the rail path; pass
+    `dist` as the min(rail, street) matrix and `dist_rail` as rail-only
+    so the per-pair winner can be identified."""
     segs = include if include is not None else list(net.segments)
     g = nx.MultiGraph()
     for seg in segs:
@@ -231,7 +240,15 @@ def eulerize(net: Network, start: str, band: str = "day",
         assert best is not None
         deadhead, end, matching = best
 
+    if dist_rail is None:
+        dist_rail = dist
     for a, b in matching:
+        if street_modes:
+            st_secs, _mode = street_time(net, a, b, street_modes)
+            if st_secs < dist_rail[a][b]:
+                seg = street_segment(net, a, b, street_modes)
+                g.add_edge(a, b, key=seg["id"], weight=seg["run_s"], seg=seg)
+                continue
         path = _expanded_path(net, a, b, band)
         for x, y in zip(path, path[1:]):
             seg = _segment_between(net, x, y)
@@ -342,7 +359,10 @@ def assign_lines(net: Network, edge_seq: list[tuple], band: str = "day"
 
     Returns (line per edge, total penalty seconds). A turnback (riding a
     segment and immediately riding it back) costs waiting for the opposite
-    train even without a line change.
+    train even without a line change. Street edges carry a pseudo-line
+    ("walk"/"bike"/"taxi"): stepping OFF the system is free (the hop's own
+    overhead covers it), boarding after a hop costs half a headway (the
+    hop's overhead already includes reaching the platform).
     """
     INF = float("inf")
     n = len(edge_seq)
@@ -354,9 +374,14 @@ def assign_lines(net: Network, edge_seq: list[tuple], band: str = "day"
         is_uturn = edge_seq[i][1] == edge_seq[i - 1][0]
         cur: dict[str, tuple[float, str | None]] = {}
         for line in edge_seq[i][3]["lines"]:
+            on_street = line not in net.lines
             best_cost, best_prev = INF, None
             for pline, (pcost, _) in prev[i - 1].items():
-                if pline != line:
+                if on_street:
+                    cost = pcost
+                elif pline not in net.lines:  # boarding after a street hop
+                    cost = pcost + net.headway_s(line, band) / 2
+                elif pline != line:
                     cost = pcost + net.transfer_penalty_s(u, line, band)
                 elif is_uturn:
                     cost = pcost + net.turnback_penalty_s(u, line, band)
@@ -378,11 +403,18 @@ def assign_lines(net: Network, edge_seq: list[tuple], band: str = "day"
 
 def solve(net: Network, start: str, band: str = "day", restarts: int = 2000,
           seed: int = 42, closed: bool = True, mode: str = "stations",
-          timetable: Timetable | None = None, depart_s: float | None = None
-          ) -> Solution:
+          timetable: Timetable | None = None, depart_s: float | None = None,
+          street: tuple[str, ...] | None = None) -> Solution:
     required, optional = split_segments(net, mode)
     all_stations = sorted(net.stations)
-    dist = _expanded_distances(net, all_stations, band)
+    dist_rail = _expanded_distances(net, all_stations, band)
+    if street:
+        # matching may join an odd pair by street hop instead of rail
+        dist = {a: {b: min(d, street_time(net, a, b, street)[0])
+                    for b, d in row.items()}
+                for a, row in dist_rail.items()}
+    else:
+        dist = dist_rail
 
     exclusion_sets = [frozenset()]  # never-worse baseline: skip nothing
     if optional:
@@ -396,7 +428,8 @@ def solve(net: Network, start: str, band: str = "day", restarts: int = 2000,
                      improve: bool = False, keep: int = 1) -> list[tuple]:
         include = [s for s in net.segments if s["id"] not in excl]
         g, end, deadhead = eulerize(net, start, band, closed=closed,
-                                    include=include, dist=dist)
+                                    include=include, dist=dist,
+                                    street_modes=street, dist_rail=dist_rail)
         ride_s = sum(d["weight"]
                      for _u, _v, _k, d in g.edges(keys=True, data=True))
         entries: list[tuple[float, list[tuple]]] = []

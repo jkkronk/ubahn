@@ -11,7 +11,7 @@ from .timetable import Timetable, simulate
 
 @dataclass
 class Leg:
-    kind: str                    # "ride" | "transfer" | "turnback"
+    kind: str                    # "ride" | "transfer" | "turnback" | "street"
     line: str | None
     from_station: str
     to_station: str
@@ -37,6 +37,8 @@ class RidePlan:
     real_waits: bool = False          # waits from the timetable, not estimates
     first_board_s: float | None = None  # first train, seconds since midnight
     sim_fallbacks: int = 0            # boundaries priced by estimate anyway
+    street_s: float = 0.0             # time on street hops (walk/bike/taxi)
+    n_street: int = 0
 
 
 def build_plan(net: Network, sol: Solution, band: str = "day",
@@ -62,11 +64,14 @@ def build_plan(net: Network, sol: Solution, band: str = "day",
     cumulative = 0.0
     n_transfers = 0
     n_turnbacks = 0
+    n_street = 0
     ride_total = 0.0
     transfer_total = 0.0
+    street_total = 0.0
 
     while i < n:
         line = lines[i]
+        on_street = line not in net.lines  # street hop pseudo-line
         j = i
         while j < n and lines[j] == line:
             # split the leg where the ride reverses direction (u-turn)
@@ -74,29 +79,37 @@ def build_plan(net: Network, sol: Solution, band: str = "day",
                 break
             j += 1
         # boundary before this leg (not before the first): a line change is
-        # a transfer, a same-line reversal is a turnback
+        # a transfer, a same-line reversal is a turnback; stepping OFF onto
+        # the street is free (the hop's own overhead covers it), boarding
+        # after a hop waits for the train only
         if i > 0:
             station = edge_tuples[i][0]
-            if lines[i - 1] != line:
+            if on_street:
+                kind = None
+            elif lines[i - 1] not in net.lines:
+                pen = net.headway_s(line, band) / 2
+                kind = "transfer"
+            elif lines[i - 1] != line:
                 pen = net.transfer_penalty_s(station, line, band)
                 kind = "transfer"
             else:
                 pen = net.turnback_penalty_s(station, line, band)
                 kind = "turnback"
-            if sim is not None:
-                pen = sim.boundary_wait[i]
-            cumulative += pen
-            transfer_total += pen
-            if kind == "transfer":
-                n_transfers += 1
-            else:
-                n_turnbacks += 1
-            legs.append(Leg(
-                kind=kind, line=line,
-                from_station=station, to_station=station,
-                toward=None, stations=[station],
-                duration_s=pen, cumulative_s=cumulative,
-            ))
+            if kind is not None:
+                if sim is not None:
+                    pen = sim.boundary_wait[i]
+                cumulative += pen
+                transfer_total += pen
+                if kind == "transfer":
+                    n_transfers += 1
+                else:
+                    n_turnbacks += 1
+                legs.append(Leg(
+                    kind=kind, line=line,
+                    from_station=station, to_station=station,
+                    toward=None, stations=[station],
+                    duration_s=pen, cumulative_s=cumulative,
+                ))
         stations = [edge_tuples[i][0]] + [e[1] for e in edge_tuples[i:j]]
         dur = sum(seg["run_s"] for _u, _v, _k, seg in edge_tuples[i:j])
         # dwell at intermediate stops of the leg (train stops, you stay on)
@@ -113,11 +126,16 @@ def build_plan(net: Network, sol: Solution, band: str = "day",
                   if seg["id"] not in covered)
         covered.update(seg["id"] for _u, _v, _k, seg in edge_tuples[i:j])
         cumulative += dur
-        ride_total += dur
+        if on_street:
+            street_total += dur
+            n_street += 1
+        else:
+            ride_total += dur
         legs.append(Leg(
-            kind="ride", line=line,
+            kind="street" if on_street else "ride", line=line,
             from_station=stations[0], to_station=stations[-1],
-            toward=_direction_terminus(net, line, stations),
+            toward=None if on_street
+            else _direction_terminus(net, line, stations),
             stations=stations, duration_s=dur, cumulative_s=cumulative,
             new_segments=new,
         ))
@@ -144,6 +162,8 @@ def build_plan(net: Network, sol: Solution, band: str = "day",
         real_waits=sim is not None,
         first_board_s=sim.first_board_s if sim is not None else None,
         sim_fallbacks=sim.fallback_boundaries if sim is not None else 0,
+        street_s=street_total,
+        n_street=n_street,
     )
 
 
