@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Riding the whole U-Bahn — how the optimization works</title>
+<style>
+  :root {
+    --bg: #f6f8fb;
+    --surface: #ffffff;
+    --ink: #18222e;
+    --muted: #5c6a79;
+    --accent: #1e4fa0;
+    --accent-ink: #ffffff;
+    --rule: #dbe3ec;
+    --warn-bg: #fdf6e7;
+    --warn-edge: #c8931d;
+    --track: #e7edf4;
+    --sans: "Avenir Next", "Seravek", "Segoe UI", system-ui, sans-serif;
+    --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f141b;
+      --surface: #161d26;
+      --ink: #e8edf4;
+      --muted: #98a5b4;
+      --accent: #71a9ea;
+      --accent-ink: #0f141b;
+      --rule: #29323e;
+      --warn-bg: #241d0d;
+      --warn-edge: #d8a63c;
+      --track: #222b36;
+    }
+  }
+  :root[data-theme="light"] {
+    --bg: #f6f8fb; --surface: #ffffff; --ink: #18222e; --muted: #5c6a79;
+    --accent: #1e4fa0; --accent-ink: #ffffff; --rule: #dbe3ec;
+    --warn-bg: #fdf6e7; --warn-edge: #c8931d; --track: #e7edf4;
+  }
+  :root[data-theme="dark"] {
+    --bg: #0f141b; --surface: #161d26; --ink: #e8edf4; --muted: #98a5b4;
+    --accent: #71a9ea; --accent-ink: #0f141b; --rule: #29323e;
+    --warn-bg: #241d0d; --warn-edge: #d8a63c; --track: #222b36;
+  }
+
+  html { background: var(--bg); }
+  body {
+    font-family: var(--sans);
+    color: var(--ink);
+    line-height: 1.55;
+    margin: 0;
+    padding: 3rem 1.25rem 4rem;
+  }
+  .page { max-width: 46rem; margin: 0 auto; }
+
+  header .eyebrow {
+    font-size: 0.72rem; letter-spacing: 0.14em; text-transform: uppercase;
+    color: var(--muted); font-weight: 600; margin-bottom: 0.9rem;
+  }
+  h1 {
+    font-size: clamp(1.8rem, 4.5vw, 2.5rem);
+    line-height: 1.12; font-weight: 700; letter-spacing: -0.015em;
+    margin: 0 0 0.7rem; text-wrap: balance;
+  }
+  .dek { font-size: 1.05rem; color: var(--muted); margin: 0 0 1.4rem; max-width: 38rem; }
+
+  .stats {
+    display: flex; flex-wrap: wrap; gap: 0.5rem 1.6rem;
+    padding: 0.8rem 0; border-top: 2px solid var(--ink);
+    border-bottom: 1px solid var(--rule); margin-bottom: 2.4rem;
+  }
+  .stats div { font-size: 0.82rem; color: var(--muted); }
+  .stats b {
+    display: block; font-family: var(--mono); font-variant-numeric: tabular-nums;
+    font-size: 1.05rem; color: var(--ink); font-weight: 600;
+  }
+
+  section { margin-bottom: 2.6rem; }
+  h2 {
+    display: flex; align-items: center; gap: 0.6rem;
+    font-size: 1.16rem; font-weight: 700; letter-spacing: -0.01em;
+    margin: 0 0 0.7rem; text-wrap: balance;
+  }
+  .roundel {
+    flex: none; width: 1.5rem; height: 1.5rem; border-radius: 0.28rem;
+    background: var(--accent); color: var(--accent-ink);
+    font-size: 0.85rem; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  p { margin: 0 0 0.9rem; max-width: 41rem; }
+  strong { font-weight: 650; }
+  a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+
+  figure {
+    margin: 1.3rem 0 0; background: var(--surface);
+    border: 1px solid var(--rule); border-radius: 0.5rem;
+    padding: 1rem 1rem 0.75rem;
+  }
+  .fig-scroll { overflow-x: auto; }
+  figcaption { font-size: 0.8rem; color: var(--muted); margin-top: 0.55rem; max-width: 40rem; }
+  svg text { font-family: var(--sans); }
+  .svg-label { font-size: 12px; fill: var(--ink); font-weight: 600; }
+  .svg-sub { font-size: 11px; fill: var(--muted); }
+  .svg-mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  .panes { display: flex; flex-wrap: wrap; gap: 1rem; }
+  .panes > div { flex: 1 1 16rem; min-width: 15rem; }
+
+  .callout {
+    background: var(--warn-bg); border-left: 4px solid var(--warn-edge);
+    border-radius: 0 0.4rem 0.4rem 0;
+    padding: 0.75rem 1rem; margin: 1.1rem 0 0; font-size: 0.92rem; max-width: 40rem;
+  }
+  .callout b { font-weight: 650; }
+
+  /* result bars */
+  .bars { display: grid; gap: 0.65rem; margin-top: 0.4rem; }
+  .bar-row { display: grid; grid-template-columns: minmax(9.5rem, 14rem) 1fr; gap: 0.8rem; align-items: center; }
+  .bar-label { font-size: 0.82rem; color: var(--muted); text-align: right; line-height: 1.25; }
+  .bar-track { background: var(--track); border-radius: 0.25rem; height: 1.55rem; position: relative; }
+  .bar-fill { position: absolute; inset: 0 auto 0 0; border-radius: 0.25rem; display: flex; }
+  .seg-ride { background: var(--accent); border-radius: 0.25rem 0 0 0.25rem; }
+  .seg-wait { background: color-mix(in srgb, var(--accent) 38%, var(--track)); border-radius: 0 0.25rem 0.25rem 0; }
+  .seg-ride:only-child { border-radius: 0.25rem; }
+  .bar-val {
+    position: absolute; right: 0.55rem; top: 50%; transform: translateY(-50%);
+    font-family: var(--mono); font-variant-numeric: tabular-nums;
+    font-size: 0.8rem; font-weight: 600; color: var(--ink);
+  }
+  .legend { display: flex; gap: 1.4rem; margin-top: 0.7rem; font-size: 0.76rem; color: var(--muted); }
+  .legend i { display: inline-block; width: 0.75rem; height: 0.75rem; border-radius: 0.15rem; margin-right: 0.35rem; vertical-align: -0.08rem; }
+
+  footer {
+    border-top: 1px solid var(--rule); padding-top: 1rem; margin-top: 2.5rem;
+    font-size: 0.8rem; color: var(--muted);
+  }
+</style>
+
+</head>
+<body>
+<div class="page">
+<header>
+  <div class="eyebrow">Technical note · Berlin U-Bahn Challenge</div>
+  <h1>Riding the whole U-Bahn, as fast as the graph allows</h1>
+  <p class="dek">How the route optimizer finds a 9 h 21 m closed tour past all
+  170 stations of the U1–U9 — and why the problem only looks like a
+  traveling-salesman problem.</p>
+  <div class="stats">
+    <div><b>170</b>stations</div>
+    <div><b>184</b>track segments</div>
+    <div><b>9</b>lines</div>
+    <div><b>9:21&#8202;h</b>fastest closed tour</div>
+    <div><b>7:53&#8202;h</b>of it riding</div>
+    <div><b>11 + 15</b>transfers + reversals</div>
+  </div>
+</header>
+
+<section>
+  <h2><span class="roundel">1</span>The rules, and what problem this actually is</h2>
+  <p>The challenge: travel past <strong>every station on every U-Bahn
+  line</strong> (S-Bahn doesn’t count), starting and finishing at
+  Leopoldplatz, stopping only to change trains. Track shared by two lines
+  counts once — riding Wittenbergplatz→Warschauer Straße covers U1 and U3
+  together.</p>
+  <p>“Visit all stations fastest” sounds like TSP. But TSP assumes you can
+  travel between any two cities directly. On rails you can’t: you move along
+  tracks, so a route is a <strong>walk in a graph</strong> whose edges are
+  track segments — a <em>covering walk</em>, a cousin of the Chinese Postman
+  problem, not TSP. And the graph leaves almost no choice: any segment
+  touching a terminus or an ordinary pass-through station <em>must</em> be
+  ridden, else that station is never passed. Only 12 junction-to-junction
+  connectors in the city centre are optional — and a search shows skipping
+  any of them loses, because the extra transfers cost more than the ~2 min
+  of track they save.</p>
+  <figure>
+    <div class="panes">
+      <div>
+        <svg viewBox="0 0 300 170" width="100%" role="img" aria-label="TSP assumption: direct travel between any pair of points">
+          <text x="10" y="18" class="svg-label">What TSP assumes</text>
+          <g stroke="var(--muted)" stroke-width="1.3" stroke-dasharray="4 4" opacity="0.75">
+            <path d="M50 60 L140 45 L250 70 L200 130 L90 140 L50 60" fill="none"/>
+            <path d="M50 60 L200 130 M140 45 L90 140" fill="none"/>
+          </g>
+          <g fill="var(--surface)" stroke="var(--ink)" stroke-width="2">
+            <circle cx="50" cy="60" r="5"/><circle cx="140" cy="45" r="5"/>
+            <circle cx="250" cy="70" r="5"/><circle cx="200" cy="130" r="5"/>
+            <circle cx="90" cy="140" r="5"/>
+          </g>
+          <text x="10" y="163" class="svg-sub">any point to any point, as the crow flies</text>
+        </svg>
+      </div>
+      <div>
+        <svg viewBox="0 0 300 170" width="100%" role="img" aria-label="Rail reality: movement only along colored track lines">
+          <text x="10" y="18" class="svg-label">What rails allow</text>
+          <path d="M20 120 C 80 115 120 80 160 70 S 260 55 290 50" fill="none" stroke="#F3791D" stroke-width="5" stroke-linecap="round"/>
+          <path d="M60 30 C 90 60 120 100 150 120 S 240 145 285 140" fill="none" stroke="#528DBA" stroke-width="5" stroke-linecap="round"/>
+          <g fill="var(--surface)" stroke="var(--ink)" stroke-width="2">
+            <circle cx="52" cy="117" r="5"/><circle cx="160" cy="70" r="5"/>
+            <circle cx="255" cy="56" r="5"/><circle cx="96" cy="66" r="5"/>
+            <circle cx="150" cy="120" r="6.5"/><circle cx="240" cy="141" r="5"/>
+          </g>
+          <text x="10" y="163" class="svg-sub">a walk along track segments; change lines at interchanges</text>
+        </svg>
+      </div>
+    </div>
+    <figcaption><b>Fig. 1</b> — the “cities” sit on tracks. Since nearly every
+    segment is forced, the optimum coincides with the ride-every-segment
+    (Chinese Postman) solution.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2><span class="roundel">2</span>What must be ridden twice</h2>
+  <p>A closed tour that rides every segment <em>exactly once</em> exists only
+  if every station has an even number of track ends (Euler, 1736). Berlin
+  doesn’t cooperate: dead-end termini like Krumme Lanke, Hönow or the whole
+  U4 stub have one track end — odd. Every odd station forces some re-riding.
+  The solver pairs up all odd stations with a <strong>minimum-weight
+  matching</strong> and duplicates the cheapest connecting paths, where
+  “cheapest” is priced on a line-expanded graph so that a detour also pays
+  for the transfers it would cause. That’s the entire source of the tour’s
+  15 direction reversals: every one is a dead-end branch ridden out and
+  back.</p>
+  <figure>
+    <svg viewBox="0 0 340 190" width="100%" style="max-width:24rem;display:block;margin:0 auto" role="img" aria-label="Y-shaped junction where each dead-end branch is ridden out and back">
+      <g stroke="#7DAD4C" stroke-width="4.5" stroke-linecap="round" fill="none">
+        <path d="M166 102 C 130 85 95 62 62 44"/>
+        <path d="M174 102 C 210 85 245 62 278 44"/>
+        <path d="M170 108 L 170 168"/>
+      </g>
+      <g stroke="#7DAD4C" stroke-width="4.5" stroke-linecap="round" fill="none" opacity="0.42">
+        <path d="M160 111 C 122 93 87 70 54 52"/>
+        <path d="M180 111 C 218 93 253 70 286 52"/>
+        <path d="M180 110 L 180 166"/>
+      </g>
+      <g fill="var(--surface)" stroke="var(--ink)" stroke-width="2">
+        <circle cx="170" cy="106" r="7"/>
+        <circle cx="58" cy="46" r="5.5"/><circle cx="282" cy="46" r="5.5"/>
+        <circle cx="175" cy="170" r="5.5"/>
+      </g>
+      <text x="42" y="30" class="svg-sub svg-mono">×2</text>
+      <text x="288" y="30" class="svg-sub svg-mono">×2</text>
+      <text x="192" y="176" class="svg-sub svg-mono">×2</text>
+      <text x="170" y="88" class="svg-sub" text-anchor="middle">junction: 3 track ends — odd</text>
+      <text x="58" y="66" class="svg-sub" text-anchor="middle">terminus</text>
+      <text x="282" y="66" class="svg-sub" text-anchor="middle">terminus</text>
+    </svg>
+    <figcaption><b>Fig. 2</b> — a branch point. To pass the termini and return,
+    each dead-end arm is swept twice; the matching decides <em>which</em>
+    repeats are cheapest network-wide, not branch by branch.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2><span class="roundel">3</span>Ordering the sweep: where the minutes hide</h2>
+  <p>Many valid tours ride the same edges; they differ in <em>when</em> you
+  cross the interchanges, and that decides transfers and turnbacks — the
+  only costs left to optimize. Three stages squeeze them out. Thousands of
+  <strong>randomized Hierholzer</strong> runs (preferring to stay on the
+  current line) generate candidate tours, each scored exactly: run time +
+  dwell + transfer (walk + wait) + turnback. A <strong>local search</strong>
+  then reverses or relocates closed sub-loops of the walk — both moves
+  provably keep it a valid tour — which makes the result essentially
+  independent of the random seed. Finally the leading tours are replayed
+  against the <strong>real VBB departure tables</strong> (71,673 departures
+  of the service day) and polished once more with simulated waits as the
+  objective: half-headway estimates are off by whole minutes, and the best
+  ordering is the one that hits the timetable’s actual connections.</p>
+  <figure class="fig-scroll">
+    <svg viewBox="0 0 860 132" width="860" role="img" aria-label="Processing pipeline drawn as a metro line with six stops">
+      <path d="M36 66 H 790" stroke="var(--accent)" stroke-width="7" stroke-linecap="round" fill="none"/>
+      <g fill="var(--surface)" stroke="var(--accent)" stroke-width="4">
+        <circle cx="52" cy="66" r="9"/><circle cx="196" cy="66" r="9"/>
+        <circle cx="340" cy="66" r="9"/><circle cx="484" cy="66" r="9"/>
+        <circle cx="628" cy="66" r="9"/>
+      </g>
+      <rect x="762" y="52" width="28" height="28" rx="5" fill="var(--accent)"/>
+      <text x="776" y="71" text-anchor="middle" font-size="14" font-weight="700" fill="var(--accent-ink)">U</text>
+      <g text-anchor="middle">
+        <text x="52" y="38" class="svg-label">VBB GTFS</text>
+        <text x="52" y="102" class="svg-sub">80 MB feed</text>
+        <text x="196" y="38" class="svg-label">Network graph</text>
+        <text x="196" y="102" class="svg-sub">184 segments, shared track deduped</text>
+        <text x="340" y="38" class="svg-label">Matching</text>
+        <text x="340" y="102" class="svg-sub">pair odd stations, duplicate paths</text>
+        <text x="484" y="38" class="svg-label">Ordering</text>
+        <text x="484" y="102" class="svg-sub">2,000 randomized tours, exact scoring</text>
+        <text x="628" y="38" class="svg-label">Local search</text>
+        <text x="628" y="102" class="svg-sub">reverse / relocate sub-loops</text>
+        <text x="776" y="38" class="svg-label">Timetable replay</text>
+        <text x="776" y="102" class="svg-sub">real waits → 9:21 h plan</text>
+      </g>
+    </svg>
+    <figcaption><b>Fig. 3</b> — the pipeline. Everything left of “Ordering”
+    runs once per network; the right half runs in ~4 s per query, so the app
+    re-solves live for any start station and departure time.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2><span class="roundel">4</span>The result — and a reality check from the data</h2>
+  <p>Departing Leopoldplatz on the 08:01 U9: <strong>9 h 21 m</strong> to
+  return, of which 7 h 53 m is riding — total waiting is squeezed to 1 h 28 m
+  across 11 transfers and 15 forced reversals. A departure-time scan finds
+  the connections barely shift the total, so there is no magic hour: the
+  tour is riding-bound, which is what an optimizer should leave behind.</p>
+  <div class="bars">
+    <div class="bar-row">
+      <div class="bar-label">pure riding time<br>(unbeatable floor)</div>
+      <div class="bar-track"><div class="bar-fill" style="width:81.3%"><div class="seg-ride" style="width:100%"></div></div><span class="bar-val">7:53</span></div>
+    </div>
+    <div class="bar-row">
+      <div class="bar-label">best tour, waits estimated<br>as half-headway</div>
+      <div class="bar-track"><div class="bar-fill" style="width:100%"><div class="seg-ride" style="width:81.3%"></div><div class="seg-wait" style="width:18.7%"></div></div><span class="bar-val">9:42</span></div>
+    </div>
+    <div class="bar-row">
+      <div class="bar-label">best tour against the<br>real timetable</div>
+      <div class="bar-track"><div class="bar-fill" style="width:96.4%"><div class="seg-ride" style="width:84.3%"></div><div class="seg-wait" style="width:15.7%"></div></div><span class="bar-val">9:21</span></div>
+    </div>
+  </div>
+  <div class="legend">
+    <span><i style="background:var(--accent)"></i>riding</span>
+    <span><i style="background:color-mix(in srgb, var(--accent) 38%, var(--track))"></i>waiting + walking</span>
+  </div>
+  <div class="callout"><b>The timetable had the last word.</b> Extracting real
+  departures revealed that construction severs the U5 (no trains
+  Kaulsdorf-Nord–Hellersdorf) and truncates weekday U1 service until
+  2026-08-21 — so the challenge is physically unrideable before
+  <b>Saturday 22 August 2026</b>, the first day every line runs end-to-end.
+  The pipeline now detects this and refuses to plan on broken days. (U6 north
+  of Kurt-Schumacher-Platz stays excluded: closed for the whole timetable
+  period.)</div>
+</section>
+
+<footer>
+  Data: VBB open GTFS feed (CC-BY) · Code, solver and Streamlit ride
+  companion: <a href="https://github.com/jkkronk/ubahn">github.com/jkkronk/ubahn</a>
+</footer>
+</div>
+</body>
+</html>

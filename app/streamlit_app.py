@@ -6,6 +6,7 @@ Run with: uv run streamlit run app/streamlit_app.py
 from __future__ import annotations
 
 import datetime as dt
+from pathlib import Path
 
 import folium
 import streamlit as st
@@ -208,7 +209,8 @@ st.sidebar.caption(
     "during the current timetable period)."
 )
 
-tab_map, tab_plan, tab_ride = st.tabs(["🗺️ Map", "📋 Plan", "✅ Ride mode"])
+tab_map, tab_plan, tab_ride, tab_about = st.tabs(
+    ["🗺️ Map", "📋 Plan", "✅ Ride mode", "📖 How it works"])
 
 # --- Map tab ---------------------------------------------------------------
 with tab_map:
@@ -396,3 +398,13 @@ with tab_ride:
                     st.session_state[key] = sid in visited
                 st.checkbox(net.name(sid), key=key,
                             on_change=_sync_checkbox, args=(sid,))
+
+# --- How it works -----------------------------------------------------------
+with tab_about:
+    report = Path(__file__).parent.parent / "docs" / "report.html"
+    if report.exists():
+        # isolated iframe: the report brings its own styles and SVG figures
+        st.iframe(report, height="content")
+    else:
+        st.info("docs/report.html not found — see the README for how the "
+                "optimization works.")

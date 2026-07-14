@@ -62,6 +62,8 @@ works without the GTFS download; re-run the pipeline to refresh.
   off, what to change to), tick off stations as you pass them (persisted to
   `data/progress.json`, survives restarts), map of visited vs remaining,
   elapsed-vs-plan delta.
+- **How it works** — a one-page illustrated report on the optimization
+  ([docs/report.html](docs/report.html)), rendered in-app.
 - Sidebar: start station, departure time, closed vs open tour,
   station-cover vs track-cover.
 
