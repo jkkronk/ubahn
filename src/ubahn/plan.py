@@ -34,9 +34,20 @@ class RidePlan:
     end: str
     station_order: list[str] = field(default_factory=list)  # first-passage order
     station_eta: dict[str, float] = field(default_factory=dict)  # planned s at first passage
+    passages: list[str] = field(default_factory=list)  # every station passage along the route
+    passage_eta: list[float] = field(default_factory=list)  # planned s per passage
     real_waits: bool = False          # waits from the timetable, not estimates
     first_board_s: float | None = None  # first train, seconds since midnight
     sim_fallbacks: int = 0            # boundaries priced by estimate anyway
+
+
+@dataclass
+class Guidance:
+    leg: Leg
+    station_idx: int            # index of next station to pass within leg.stations
+    entry_boundary: Leg | None  # transfer/turnback to make now before riding leg
+    next_boundary: Leg | None   # transfer/turnback after this leg
+    follow: Leg | None          # ride leg after next_boundary
 
 
 def build_plan(net: Network, sol: Solution, band: str = "day",
@@ -57,6 +68,7 @@ def build_plan(net: Network, sol: Solution, band: str = "day",
     legs: list[Leg] = []
     covered: set[str] = set()
     station_eta: dict[str, float] = {}
+    passage_eta: list[float] = []
     i = 0
     n = len(edge_tuples)
     cumulative = 0.0
@@ -101,13 +113,16 @@ def build_plan(net: Network, sol: Solution, band: str = "day",
         dur = sum(seg["run_s"] for _u, _v, _k, seg in edge_tuples[i:j])
         # dwell at intermediate stops of the leg (train stops, you stay on)
         dur += sum(seg["dwell_s"] for _u, _v, _k, seg in edge_tuples[i:j][1:])
-        # planned first-passage times within this leg
+        # planned passage times within this leg
         t = cumulative
+        if i == 0:
+            passage_eta.append(t)
         station_eta.setdefault(edge_tuples[i][0], t)
         for k, (_u, _v, _k2, seg) in enumerate(edge_tuples[i:j]):
             if k > 0:
                 t += seg["dwell_s"]
             t += seg["run_s"]
+            passage_eta.append(t)
             station_eta.setdefault(edge_tuples[i + k][1], t)
         new = sum(1 for _u, _v, _k, seg in edge_tuples[i:j]
                   if seg["id"] not in covered)
@@ -141,10 +156,50 @@ def build_plan(net: Network, sol: Solution, band: str = "day",
         end=sol.end,
         station_order=station_order,
         station_eta=station_eta,
+        passages=list(sol.node_sequence),
+        passage_eta=passage_eta,
         real_waits=sim is not None,
         first_board_s=sim.first_board_s if sim is not None else None,
         sim_fallbacks=sim.fallback_boundaries if sim is not None else 0,
     )
+
+
+def guidance_for(plan: RidePlan, step: int) -> Guidance | None:
+    """Return active ride-leg guidance for the current route passage index.
+
+    Tracks position along `plan.passages` (0 .. len(passages)) rather than
+    only unique visited stations, so pure re-ride return legs and closed-tour
+    finishes back to the start station are guided step by step.
+    """
+    step = max(0, step)
+    cursor = 0
+    seen_ride = 0
+    for k, leg in enumerate(plan.legs):
+        if leg.kind != "ride":
+            continue
+        start_idx = 0 if seen_ride == 0 else 1
+        count = len(leg.stations) - start_idx
+        if step < cursor + count:
+            station_idx = start_idx + (step - cursor)
+            entry_boundary = (
+                plan.legs[k - 1]
+                if station_idx == 1 and k > 0 and plan.legs[k - 1].kind != "ride"
+                else None
+            )
+            next_boundary = next((l for l in plan.legs[k + 1:]
+                                  if l.kind != "ride"), None)
+            follow = next((l for l in plan.legs[k + 1:]
+                           if l.kind == "ride"), None)
+            return Guidance(
+                leg=leg,
+                station_idx=station_idx,
+                entry_boundary=entry_boundary,
+                next_boundary=next_boundary,
+                follow=follow,
+            )
+        cursor += count
+        seen_ride += 1
+    return None
 
 
 def _direction_terminus(net: Network, line: str, stations: list[str]

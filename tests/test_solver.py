@@ -193,6 +193,7 @@ def test_timetable_solution_covers_everything(real):
     assert plan.real_waits
     assert plan.first_board_s >= 8 * 3600
     assert 7 * 3600 < plan.total_s < 12 * 3600
+    assert abs(sol.score_s - plan.total_s) < 1
 
 
 def test_plan_legs_consistent(real):
@@ -203,3 +204,91 @@ def test_plan_legs_consistent(real):
     for a, b in zip(rides, rides[1:]):
         assert a.to_station == b.from_station
     assert abs(plan.legs[-1].cumulative_s - plan.total_s) < 1
+    assert len(plan.passages) == len(sol.node_sequence)
+    assert len(plan.passage_eta) == len(sol.node_sequence)
+
+
+def test_expanded_path_preserves_parallel_track_segment():
+    """A U1 deadhead across Wittenbergplatz-Nollendorfplatz must use the
+    U1/U3 segment rather than the faster parallel U2 segment."""
+    from ubahn.solver import _expanded_path
+
+    net = Network.load()
+    u = net.station_by_name("Uhlandstr.")
+    v = net.station_by_name("Kurfürstenstr.")
+    steps = _expanded_path(net, u, v, "day")
+    wn_steps = [seg for a, b, seg in steps
+                if {net.name(a), net.name(b)}
+                == {"U Wittenbergplatz", "U Nollendorfplatz"}]
+    assert len(wn_steps) == 1
+    assert "U1" in wn_steps[0]["lines"]
+
+
+def test_eulerize_colliding_station_id_suffixes():
+    """Station IDs sharing the same last-4 characters must not collide when
+    duplicating edges in eulerize()."""
+    from ubahn.solver import eulerize
+
+    # Two pairs of leaves sharing suffix "0001" across a shared bridge X-Y
+    net = make_net(
+        ["L1_0001", "L2_0001", "X", "Y", "R1_0001", "R2_0001"],
+        [
+            ("L1_0001", "X", ["U1"], 60),
+            ("L2_0001", "X", ["U1"], 60),
+            ("X", "Y", ["U1"], 60),
+            ("Y", "R1_0001", ["U1"], 60),
+            ("Y", "R2_0001", ["U1"], 60),
+        ],
+        {"U1": {"stations": ["L1_0001", "L2_0001", "X", "Y", "R1_0001", "R2_0001"]}},
+    )
+    g, end, _dh = eulerize(net, "X", closed=True)
+    assert end == "X"
+    # Every leaf must have degree 2 (out and back), and bridge X-Y stays even
+    assert all(deg % 2 == 0 for _n, deg in g.degree())
+
+
+def test_guidance_tracks_return_legs_and_closed_finish():
+    """Step-based guidance must not skip pure re-ride return legs or declare
+    completion before returning to the start on a closed tour."""
+    from ubahn import progress as prog
+    from ubahn.plan import guidance_for
+
+    net = make_net(
+        ["A", "B", "C"],
+        [("A", "B", ["U1"], 100), ("B", "C", ["U1"], 100)],
+        {"U1": {"stations": ["A", "B", "C"]}},
+    )
+    sol = solve(net, "A", restarts=50, seed=1, closed=True, mode="tracks")
+    plan = build_plan(net, sol)
+    # Passages: A -> B -> C -> B -> A (5 passages, 2 ride legs + 1 turnback)
+    assert plan.passages == ["A", "B", "C", "B", "A"]
+
+    state = {"started_at": None, "visited": {}, "events": [], "step": 0}
+    # Step 0..2: outbound leg A -> B -> C
+    for expected_idx in (0, 1, 2):
+        g = guidance_for(plan, prog.current_step(state, plan.passages))
+        assert g is not None
+        assert g.station_idx == expected_idx
+        assert g.entry_boundary is None
+        prog.advance_step(state, plan.passages)
+
+    # All 3 unique stations are now visited, but we are at C and must ride back!
+    assert set(state["visited"]) == {"A", "B", "C"}
+    g_ret = guidance_for(plan, prog.current_step(state, plan.passages))
+    assert g_ret is not None
+    assert g_ret.entry_boundary is not None
+    assert g_ret.entry_boundary.kind == "turnback"
+    assert g_ret.leg.stations[g_ret.station_idx:] == ["B", "A"]
+
+    # Advance onto B (re-ride), then undo: B must remain in visited
+    prog.advance_step(state, plan.passages)
+    assert prog.current_step(state, plan.passages) == 4
+    prog.undo_step(state, plan.passages)
+    assert prog.current_step(state, plan.passages) == 3
+    assert "B" in state["visited"]
+
+    # Finish return leg: pass B then A
+    prog.advance_step(state, plan.passages)
+    assert guidance_for(plan, prog.current_step(state, plan.passages)) is not None
+    prog.advance_step(state, plan.passages)
+    assert guidance_for(plan, prog.current_step(state, plan.passages)) is None

@@ -15,7 +15,7 @@ from streamlit_folium import st_folium
 
 from ubahn import progress as prog
 from ubahn.model import Network
-from ubahn.plan import RidePlan, build_plan, format_duration
+from ubahn.plan import RidePlan, build_plan, format_duration, guidance_for
 from ubahn.solver import assign_lines, solve
 from ubahn.timetable import Timetable, best_departures, fmt_clock
 
@@ -63,23 +63,6 @@ def card(inner_html: str, color: str) -> None:
         f'padding:12px 16px;margin:4px 0 10px;font-size:1.1rem">'
         f'{inner_html}</div>',
         unsafe_allow_html=True)
-
-
-def guidance(plan: RidePlan, visited: set[str]):
-    """Current ride leg, index of the next station to pass within it, the
-    boundary leg that follows, and the ride leg after that."""
-    remaining = [s for s in plan.station_order if s not in visited]
-    if not remaining:
-        return None
-    nxt = remaining[0]
-    for k, leg in enumerate(plan.legs):
-        if leg.kind == "ride" and nxt in leg.stations:
-            boundary = next((l for l in plan.legs[k + 1:]
-                             if l.kind != "ride"), None)
-            follow = next((l for l in plan.legs[k + 1:]
-                           if l.kind == "ride"), None)
-            return leg, leg.stations.index(nxt), boundary, follow
-    return None
 
 
 def base_map(net: Network) -> folium.Map:
@@ -176,7 +159,8 @@ with st.sidebar.expander("Solver settings"):
 
 sol, plan = solve_route(band, int(seed), int(restarts), closed, mode,
                         start_id, depart_s)
-if not hasattr(plan, "real_waits") or not hasattr(sol, "skipped_segments"):
+if (not hasattr(plan, "real_waits") or not hasattr(plan, "passages")
+        or not hasattr(sol, "skipped_segments")):
     # hot reload left an object from an older code version in the cache
     st.cache_resource.clear()
     st.rerun()
@@ -305,55 +289,81 @@ with tab_ride:
     state = prog.load()
     visited = set(state["visited"])
     order = plan.station_order
-    remaining = [s for s in order if s not in visited]
+    passages = plan.passages
+    step = prog.current_step(state, passages)
 
-    g = guidance(plan, visited)
+    g = guidance_for(plan, step)
     if g is not None:
-        leg, idx, boundary, follow = g
+        leg = g.leg
         color = line_color(net, leg.line)
-        to_pass = leg.stations[idx:]
+        if g.entry_boundary is not None:
+            eb = g.entry_boundary
+            eb_station = net.name(eb.from_station)
+            if eb.kind == "transfer":
+                now_txt = (f"🚶 <b>Change now</b> at {eb_station} to "
+                           f"{badge(net, leg.line)} toward <b>{leg.toward}</b> "
+                           f"(≈ {format_duration(eb.duration_s)})")
+            else:
+                now_txt = (f"↩️ <b>Turn back now</b> at {eb_station} on "
+                           f"{badge(net, leg.line)} toward <b>{leg.toward}</b> "
+                           f"(≈ {format_duration(eb.duration_s)} wait)")
+            card(now_txt, color)
+        to_pass = leg.stations[g.station_idx:]
         stations_txt = " · ".join(net.name(s) for s in to_pass[:8])
         if len(to_pass) > 8:
             stations_txt += " · …"
         card(
             f"{badge(net, leg.line)} toward <b>{leg.toward}</b> — "
             f"get off at <b>{net.name(leg.to_station)}</b> "
-            f"({len(to_pass)} station{'s' if len(to_pass) > 1 else ''} "
-            f"to tick)<br>"
+            f"({len(to_pass)} stop{'s' if len(to_pass) > 1 else ''} "
+            f"remaining)<br>"
             f'<span style="font-size:0.85rem;opacity:0.75">{stations_txt}'
             f"</span>",
             color)
-        if boundary is not None and follow is not None:
-            b_station = net.name(boundary.from_station)
-            if boundary.kind == "transfer":
-                nxt_txt = (f"🚶 then change to {badge(net, follow.line)} "
-                           f"toward <b>{follow.toward}</b> at {b_station} "
-                           f"(≈ {format_duration(boundary.duration_s)})")
+        if g.next_boundary is not None and g.follow is not None:
+            b_station = net.name(g.next_boundary.from_station)
+            if g.next_boundary.kind == "transfer":
+                nxt_txt = (f"🚶 then change to {badge(net, g.follow.line)} "
+                           f"toward <b>{g.follow.toward}</b> at {b_station} "
+                           f"(≈ {format_duration(g.next_boundary.duration_s)})")
             else:
                 nxt_txt = (f"↩️ then turn back at {b_station} "
-                           f"({badge(net, follow.line)} toward "
-                           f"<b>{follow.toward}</b>, "
-                           f"≈ {format_duration(boundary.duration_s)} wait)")
-            card(nxt_txt, line_color(net, follow.line))
+                           f"({badge(net, g.follow.line)} toward "
+                           f"<b>{g.follow.toward}</b>, "
+                           f"≈ {format_duration(g.next_boundary.duration_s)} wait)")
+            card(nxt_txt, line_color(net, g.follow.line))
         else:
             card(f"🏁 last leg — finish at <b>{net.name(plan.end)}</b>",
                  "#1a7f37")
 
     col_a, col_b = st.columns([2, 1])
     with col_a:
-        if remaining:
-            nxt = remaining[0]
-            if st.button(f"✅ Passed **{net.name(nxt)}**",
+        if step < len(passages):
+            nxt = passages[step]
+            if step == len(passages) - 1 and plan.start == plan.end:
+                suffix = " (finish)"
+            elif nxt in visited:
+                suffix = " (re-ride)"
+            else:
+                suffix = ""
+            if st.button(f"✅ Passed **{net.name(nxt)}**{suffix}",
                          type="primary", width="stretch"):
-                prog.save(prog.mark_visited(state, nxt))
+                prog.save(prog.advance_step(state, passages))
                 st.session_state[f"chk_{nxt}"] = True
                 st.rerun()
-            upcoming = remaining[1:6]
+            upcoming = passages[step + 1 : step + 6]
             if upcoming:
                 st.caption("then: " + " → ".join(net.name(s) for s in upcoming))
         else:
-            st.success("🎉 All stations passed — challenge complete!")
-        if visited:
+            st.success("🎉 Tour complete — challenge finished!")
+        if step > 0:
+            last = passages[step - 1]
+            if st.button(f"↩︎ Undo {net.name(last)}"):
+                state = prog.undo_step(state, passages)
+                prog.save(state)
+                st.session_state[f"chk_{last}"] = last in state["visited"]
+                st.rerun()
+        elif visited:
             last = max(visited, key=lambda s: state["visited"][s])
             if st.button(f"↩︎ Undo {net.name(last)}"):
                 prog.save(prog.unmark_visited(state, last))
@@ -373,10 +383,11 @@ with tab_ride:
             if seg["u"] in visited and seg["v"] in visited)
         st.metric("Segments (both ends passed)",
                   f"{seg_done} / {len(net.segments)}")
-        if state["started_at"] and visited:
+        if state["started_at"] and (step > 0 or visited):
             started = dt.datetime.fromisoformat(state["started_at"])
             elapsed = (dt.datetime.now() - started).total_seconds()
-            planned = max(plan.station_eta.get(s, 0) for s in visited)
+            planned = (plan.passage_eta[step - 1] if step > 0
+                       else max(plan.station_eta.get(s, 0) for s in visited))
             delta = elapsed - planned
             sign = "+" if delta >= 0 else "−"
             st.metric("Elapsed vs plan",
