@@ -347,23 +347,8 @@ def build(service_date: dt.date) -> tuple[dict, dict]:
                 return round(median(estimates))
         return None
 
-    # --- Headways per line per time band ------------------------------------
-    def headways_for(line: str) -> dict[str, float]:
-        seq = line_sequences[line]
-        mid = seq[len(seq) // 2]
-        deps = st_day[(st_day["line"] == line) & (st_day["station"] == mid)]
-        bands = {"day": (8 * 3600, 20 * 3600), "evening": (20 * 3600, 24 * 3600)}
-        out = {}
-        for band, (lo, hi) in bands.items():
-            # departures in one direction only: split by next-station heuristic
-            times = sorted(deps[(deps["dep_s"] >= lo) & (deps["dep_s"] < hi)]["dep_s"])
-            if len(times) < 4:
-                out[band] = 10.0
-                continue
-            gaps = [b - a for a, b in zip(times, times[1:]) if 60 <= b - a <= 1800]
-            # both directions pass the same station: doubled frequency, so x2
-            out[band] = round(2 * median(gaps) / 60, 1) if gaps else 10.0
-        return out
+    # --- Departures & headways per line per time band -----------------------
+    departures = build_departures(st_day, line_sequences, pos_by_line)
 
     # --- Segments: dedup shared track ---------------------------------------
     name_of = lambda s: station_meta[s]["name"]  # noqa: E731
@@ -438,7 +423,9 @@ def build(service_date: dt.date) -> tuple[dict, dict]:
             route_name[rid]: {
                 "color": route_color.get(rid) or "888888",
                 "stations": line_sequences[route_name[rid]],
-                "headway_min": headways_for(route_name[rid]),
+                "headway_min": compute_headways(
+                    departures, route_name[rid],
+                    line_sequences[route_name[rid]]),
             }
             for rid in sorted(routes["route_id"], key=lambda r: route_name[r])
             if route_name[rid] in line_sequences
@@ -457,9 +444,30 @@ def build(service_date: dt.date) -> tuple[dict, dict]:
             "generated": dt.datetime.now().isoformat(timespec="seconds"),
             "source": "VBB GTFS (CC-BY), https://www.vbb.de/vbbgtfs",
         },
-        "departures": build_departures(st_day, line_sequences, pos_by_line),
+        "departures": departures,
     }
     return network, timetable
+
+
+def compute_headways(departures: dict, line: str,
+                     seq: list[str]) -> dict[str, float]:
+    """Median single-direction headway (minutes) per time band at midpoint."""
+    mid = seq[len(seq) // 2]
+    # fall back to nearby stations if the exact midpoint is service-skipped
+    candidates = [mid] + [s for s in seq if s != mid]
+    by_dir = next((d for s in candidates
+                   if (d := departures.get(s, {}).get(line))), {})
+    bands = {"day": (8 * 3600, 20 * 3600), "evening": (20 * 3600, 24 * 3600)}
+    out: dict[str, float] = {}
+    for band, (lo, hi) in bands.items():
+        gaps: list[int] = []
+        for times in by_dir.values():
+            window = [t for t in times if lo <= t < hi]
+            gaps.extend(b - a for a, b in zip(window, window[1:])
+                        if 60 <= b - a <= 3600)
+        out[band] = round(median(gaps) / 60, 1) if gaps else 10.0
+    return out
+
 
 
 def build_departures(st_day, line_sequences, pos_by_line
@@ -553,12 +561,12 @@ def _slice_geometry(shapes, trips_by_line, trip_shape, line, u, v,
                 shape_id = trip_shape.get(_tid)
                 pts = shapes.get(str(shape_id)) if shape_id else None
                 if not pts:
-                    return straight
+                    break
                 iu = _nearest_idx(pts, station_meta[u])
                 iv = _nearest_idx(pts, station_meta[v])
                 lo, hi = min(iu, iv), max(iu, iv)
                 if hi - lo < 1:
-                    return straight
+                    break
                 sliced = pts[lo:hi + 1]
                 if iu > iv:
                     sliced = sliced[::-1]

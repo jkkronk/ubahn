@@ -60,11 +60,20 @@ def _expanded_distances(net: Network, sources: list[str], band: str
     return dist
 
 
-def _expanded_path(net: Network, u: str, v: str, band: str) -> list[str]:
-    """Station-id path of the cheapest line-aware route from u to v."""
-    g = net.line_expanded_graph(band)
-    starts = [(u, line) for line in net.stations[u]["lines"]]
-    targets = {(v, line) for line in net.stations[v]["lines"]}
+def _expanded_path(net: Network, u: str, v: str, band: str,
+                   g: nx.Graph | None = None,
+                   seg_by_id: dict[str, dict] | None = None
+                   ) -> list[tuple[str, str, dict]]:
+    """(from_station, to_station, segment) steps of the cheapest line-aware
+    route from u to v, preserving the chosen segment on parallel tracks."""
+    if g is None:
+        g = net.line_expanded_graph(band)
+    if seg_by_id is None:
+        seg_by_id = {s["id"]: s for s in net.segments}
+    starts = [(u, line) for line in net.stations[u]["lines"]
+              if (u, line) in g]
+    targets = {(v, line) for line in net.stations[v]["lines"]
+               if (v, line) in g}
     best_path, best_cost = None, float("inf")
     for s in starts:
         costs, paths = nx.single_source_dijkstra(g, s, weight="weight")
@@ -72,17 +81,12 @@ def _expanded_path(net: Network, u: str, v: str, band: str) -> list[str]:
             if t in costs and costs[t] < best_cost:
                 best_cost, best_path = costs[t], paths[t]
     assert best_path is not None, f"no path {u} -> {v}"
-    stations = [best_path[0][0]]
-    for node in best_path[1:]:
-        if node[0] != stations[-1]:
-            stations.append(node[0])
-    return stations
-
-
-def _segment_between(net: Network, u: str, v: str) -> dict:
-    cands = [s for s in net.segments if {s["u"], s["v"]} == {u, v}]
-    assert cands, f"no segment between {net.name(u)} and {net.name(v)}"
-    return min(cands, key=net.segment_weight)
+    steps: list[tuple[str, str, dict]] = []
+    for a_node, b_node in zip(best_path, best_path[1:]):
+        if a_node[0] != b_node[0]:
+            seg = seg_by_id[g[a_node][b_node]["seg_id"]]
+            steps.append((a_node[0], b_node[0], seg))
+    return steps
 
 
 # --------------------------------------------------------------------------
@@ -231,12 +235,17 @@ def eulerize(net: Network, start: str, band: str = "day",
         assert best is not None
         deadhead, end, matching = best
 
-    for a, b in matching:
-        path = _expanded_path(net, a, b, band)
-        for x, y in zip(path, path[1:]):
-            seg = _segment_between(net, x, y)
-            g.add_edge(x, y, key=f"{seg['id']}-dup-{a[-4:]}{b[-4:]}",
-                       weight=net.segment_weight(seg), seg=seg)
+    if matching:
+        expanded_g = net.line_expanded_graph(band)
+        seg_by_id = {s["id"]: s for s in net.segments}
+        dup_idx = 0
+        for a, b in matching:
+            for x, y, seg in _expanded_path(net, a, b, band,
+                                            g=expanded_g,
+                                            seg_by_id=seg_by_id):
+                dup_idx += 1
+                g.add_edge(x, y, key=f"{seg['id']}-dup-{dup_idx}",
+                           weight=net.segment_weight(seg), seg=seg)
 
     assert nx.has_eulerian_path(g, source=start), "eulerization failed"
     if closed:
@@ -453,7 +462,9 @@ def solve(net: Network, start: str, band: str = "day", restarts: int = 2000,
         polished = []
         for e in ranked[:3]:
             es, s = _improve(net, e[1], band, score_fn=sim_score)
-            polished.append((s, (e[0], es, e[2], e[3], e[4])))
+            sim = simulate(net, timetable, es,
+                           assign_lines(net, es, band)[0], depart_s, band)
+            polished.append((s, (sim.total_s, es, e[2], e[3], e[4])))
         best = min(polished, key=lambda x: x[0])[1]
     else:
         best = min(candidates + scout, key=lambda x: x[0])

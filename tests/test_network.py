@@ -61,4 +61,6 @@ def test_leopoldplatz_exists(net):
 
 def test_headways_present(net):
     for line, info in net.lines.items():
-        assert 2 <= info["headway_min"]["day"] <= 21, line
+        for band in ("day", "evening"):
+            hw = info["headway_min"][band]
+            assert 4.0 <= hw <= 15.0, (line, band, hw)
